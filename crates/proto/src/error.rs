@@ -4,31 +4,15 @@ use core::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     // Fewer bytes than what the header needs
-    Truncated {
-        needed: usize,
-        got: usize,
-    },
-
+    Truncated { needed: usize, got: usize },
     //More bytes than what the header + payload needs
-    TrailingBytes {
-        expected: usize,
-        got: usize,
-    },
-    
+    TrailingBytes { expected: usize, got: usize },
     BadMagic(u16),
     UnsupportedVersion(u8),
-    BadCrc {
-        expected: u32,
-        computed: u32,
-    },
+    BadCrc { expected: u32, computed: u32 },
     UnknownMsgType(u8),
-
     // Payload length is wrong for message type
-    BadPayloadLen {
-        msg_type: u8,
-        len: usize,
-    },
-
+    BadPayloadLen { msg_type: u8, len: usize },
     BadSampleCount(u8),
     UnknownCommand(u8),
     UnknownAckStatus(u8),
