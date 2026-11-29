@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/proto", "crates/node", "crates/ground"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+proto = { path = "crates/proto" }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+rand_chacha = "0.3"
+crc32fast = { version = "1", default-features = false }
+proptest = "1"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

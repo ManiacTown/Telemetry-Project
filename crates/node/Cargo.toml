@@ -1,0 +1,15 @@
+[package]
+name = "node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Simulated vehicle node: physics model, fixed-rate telemetry loop, fault injection"
+
+[dependencies]
+proto = { workspace = true }
+clap = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true
