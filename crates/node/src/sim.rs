@@ -10,6 +10,7 @@ const DRAG_AREA_M2: f64 = 0.3; // drag coefficient x reference area
 const SEA_LEVEL_DENSITY: f64 = 1.225; // kg/m^3
 const SCALE_HEIGHT_M: f64 = 8_500.0;
 const AMBIENT_C: f64 = 20.0;
+const OVERHEAT_C_PER_S: f64 = 1.0;
 
 #[derive(Debug, Clone)]
 pub struct Vehicle {
@@ -20,6 +21,7 @@ pub struct Vehicle {
     pub propellant_kg: f64,
     pub battery_v: f64,
     pub temperature_c: f64,
+    pub overheating: bool,
 }
 
 impl Default for Vehicle {
@@ -32,6 +34,7 @@ impl Default for Vehicle {
             propellant_kg: PROPELLANT_KG,
             battery_v: 16.8,
             temperature_c: AMBIENT_C,
+            overheating: false,
         }
     }
 }
@@ -64,6 +67,9 @@ impl Vehicle {
             self.temperature_c += 0.08 * dt;
         } else {
             self.temperature_c = (self.temperature_c - 0.02 * dt).max(AMBIENT_C);
+        }
+        if self.overheating {
+            self.temperature_c += OVERHEAT_C_PER_S * dt;
         }
         self.battery_v -= 0.002 * dt;
         self.time_s += dt;
@@ -125,6 +131,31 @@ mod tests {
         let v = fly(2_000.0);
         assert_eq!(v.altitude_m, 0.0);
         assert!(v.velocity_mps >= 0.0);
+    }
+
+    #[test]
+    fn normal_flight_stays_cool_and_overheat_climbs() {
+        // Ground limits put temperature yellow at 45 C. A normal flight peaks
+        // around 32 C (0.08 C/s for the 150 s burn), so it never alarms.
+        let peak = {
+            let mut v = Vehicle::default();
+            let mut peak = v.temperature_c;
+            for _ in 0..30_000 {
+                v.step(0.01);
+                peak = peak.max(v.temperature_c);
+            }
+            peak
+        };
+        assert!(peak < 35.0, "peak {peak}");
+
+        let mut v = Vehicle {
+            overheating: true,
+            ..Vehicle::default()
+        };
+        for _ in 0..4_000 {
+            v.step(0.01);
+        }
+        assert!(v.temperature_c > 60.0, "{}", v.temperature_c);
     }
 
     #[test]

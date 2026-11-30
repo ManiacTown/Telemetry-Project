@@ -26,6 +26,7 @@ impl MsgType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub node_id: u16,
+    pub session: u32,
     pub seq: u32,
     pub timestamp_ns: u64,
 }

@@ -4,7 +4,7 @@ use crate::{DecodeError, EncodeError, HEADER_LEN, MAGIC, PROTOCOL_VERSION};
 const SAMPLE_LEN: usize = 6; // u16 channel + f32 value
 const COMMAND_PAYLOAD_LEN: usize = 7; // u32 cmd_id + u8 code + u16 arg
 const ACK_PAYLOAD_LEN: usize = 5; // u32 cmd_id + u8 status
-const CRC_OFFSET: usize = 20;
+const CRC_OFFSET: usize = 24;
 
 const CMD_SET_RATE: u8 = 1;
 const CMD_SAFE_MODE: u8 = 2;
@@ -39,6 +39,7 @@ pub fn encode(packet: &Packet, out: &mut [u8]) -> Result<usize, EncodeError> {
     let buf = &mut out[..total];
     let Header {
         node_id,
+        session,
         seq,
         timestamp_ns,
     } = packet.header;
@@ -49,8 +50,9 @@ pub fn encode(packet: &Packet, out: &mut [u8]) -> Result<usize, EncodeError> {
     buf[4..6].copy_from_slice(&node_id.to_le_bytes());
     // plen is at most 1 + 64 * 6 = 385, so it always fits in a u16.
     buf[6..8].copy_from_slice(&(plen as u16).to_le_bytes());
-    buf[8..12].copy_from_slice(&seq.to_le_bytes());
-    buf[12..20].copy_from_slice(&timestamp_ns.to_le_bytes());
+    buf[8..12].copy_from_slice(&session.to_le_bytes());
+    buf[12..16].copy_from_slice(&seq.to_le_bytes());
+    buf[16..24].copy_from_slice(&timestamp_ns.to_le_bytes());
 
     let payload = &mut buf[HEADER_LEN..];
     match &packet.body {
@@ -136,8 +138,9 @@ pub fn decode(buf: &[u8]) -> Result<Packet, DecodeError> {
     let msg_type = MsgType::from_u8(type_byte).ok_or(DecodeError::UnknownMsgType(type_byte))?;
     let header = Header {
         node_id: u16_at(buf, 4),
-        seq: u32_at(buf, 8),
-        timestamp_ns: u64_at(buf, 12),
+        session: u32_at(buf, 8),
+        seq: u32_at(buf, 12),
+        timestamp_ns: u64_at(buf, 16),
     };
     let payload = &buf[HEADER_LEN..];
     let bad_len = DecodeError::BadPayloadLen {
@@ -204,6 +207,7 @@ mod tests {
     fn header() -> Header {
         Header {
             node_id: 7,
+            session: 0xDEAD_BEEF,
             seq: 42,
             timestamp_ns: 123_456_789,
         }
@@ -262,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn header_is_24_bytes_and_layout_is_little_endian() {
+    fn header_is_28_bytes_and_layout_is_little_endian() {
         let b = encoded(&Packet {
             header: header(),
             body: Body::Heartbeat,
@@ -270,7 +274,9 @@ mod tests {
         assert_eq!(b.len(), HEADER_LEN);
         assert_eq!(&b[0..2], &[0x58, 0x54]); // 0x5458 little-endian
         assert_eq!(b[3], MsgType::Heartbeat as u8);
-        assert_eq!(&b[8..12], &42u32.to_le_bytes());
+        assert_eq!(&b[8..12], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&b[12..16], &42u32.to_le_bytes());
+        assert_eq!(&b[16..24], &123_456_789u64.to_le_bytes());
     }
 
     #[test]
@@ -279,7 +285,7 @@ mod tests {
         assert_eq!(
             encode(&telemetry(), &mut buf),
             Err(EncodeError::BufferTooSmall {
-                needed: 37,
+                needed: 41,
                 got: 10
             })
         );
@@ -289,7 +295,7 @@ mod tests {
     fn short_input_is_truncated() {
         assert_eq!(
             decode(&[0u8; 5]),
-            Err(DecodeError::Truncated { needed: 24, got: 5 })
+            Err(DecodeError::Truncated { needed: 28, got: 5 })
         );
         let b = encoded(&telemetry());
         assert!(matches!(

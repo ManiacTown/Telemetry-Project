@@ -9,6 +9,7 @@ pub struct RateStats {
     pub skipped: u64,
     /// Worst wake-up lateness seen.
     pub max_late: Duration,
+    pub last_late: Duration,
     total_late: Duration,
 }
 
@@ -59,6 +60,7 @@ impl RateLoop {
         self.stats.ticks += 1;
         self.stats.total_late += late;
         self.stats.max_late = self.stats.max_late.max(late);
+        self.stats.last_late = late;
 
         self.next += self.period;
         // If we're more than a full period behind (machine stalled, debugger
