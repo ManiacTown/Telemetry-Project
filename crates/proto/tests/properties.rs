@@ -5,12 +5,14 @@ use proto::{
 };
 
 fn arb_header() -> impl Strategy<Value = Header> {
-    (any::<u16>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(|(node_id, session, seq, timestamp_ns)| Header {
-        node_id,
-        session,
-        seq,
-        timestamp_ns,
-    })
+    (any::<u16>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(
+        |(node_id, session, seq, timestamp_ns)| Header {
+            node_id,
+            session,
+            seq,
+            timestamp_ns,
+        },
+    )
 }
 
 fn arb_samples() -> impl Strategy<Value = Samples> {

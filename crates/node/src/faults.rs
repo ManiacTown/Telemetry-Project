@@ -80,7 +80,6 @@ impl Datagram {
     }
 }
 
-
 /// A packet in the delay queue. Ordered by release time, then by the order it
 /// was queued, so packets due at the same instant leave in send order and a
 /// run is reproducible.
