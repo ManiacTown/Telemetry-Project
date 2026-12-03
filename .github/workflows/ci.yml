@@ -17,3 +17,24 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
       - run: cargo build -p proto --no-default-features
+
+  # Every interleaving of the ring buffer's two threads (bounded preemptions).
+  loom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p ringbuf --test loom --release
+        env:
+          RUSTFLAGS: --cfg loom
+
+  # Undefined-behavior check of the ring buffer's unsafe code.
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: cargo miri test -p ringbuf --lib

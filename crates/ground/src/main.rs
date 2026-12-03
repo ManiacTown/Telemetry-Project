@@ -1,13 +1,16 @@
-use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ground::fleet::Fleet;
 use ground::health::HealthConfig;
 use ground::limits::DEFAULT_LIMITS;
-use proto::{channel, MAX_PACKET_LEN};
+use ground::receiver::{self, Datagram};
+use proto::channel;
 
 #[derive(Parser, Debug)]
 #[command(about = "Ground station for telemetry-rs")]
@@ -34,6 +37,10 @@ struct Args {
     /// (it clears below half of it). Tighten on a real-time OS.
     #[arg(long, default_value_t = 5.0, value_parser = percent)]
     late_pct: f64,
+    /// Datagrams the receiver-to-processor ring buffer holds (rounded up to
+    /// a power of two). When full, the oldest are dropped and counted.
+    #[arg(long, default_value_t = 4096)]
+    ring_capacity: usize,
 }
 
 /// Parses a finite, non-negative number for clap.
@@ -69,13 +76,8 @@ fn main() -> ExitCode {
 
 fn run(args: &Args) -> std::io::Result<()> {
     let socket = UdpSocket::bind(&args.listen)?;
-    // Wake up at least every 100 ms even with no traffic, so reports keep
-    // coming (and a silent node shows as silent).
-    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
     println!("ground station listening on {}", socket.local_addr()?);
 
-    let report_every = Duration::from_secs_f64(args.report_every);
-    let start = Instant::now();
     let health = HealthConfig {
         stale_after: Duration::from_millis(args.stale_ms),
         lost_after: Duration::from_millis(args.lost_ms),
@@ -85,32 +87,38 @@ fn run(args: &Args) -> std::io::Result<()> {
         ..HealthConfig::default()
     };
     let mut fleet = Fleet::with_config(health, DEFAULT_LIMITS);
-    // One byte bigger than the largest valid packet, so an oversized datagram
-    // shows up as "trailing bytes" instead of being silently cut to size.
-    let mut buf = [0u8; MAX_PACKET_LEN + 1];
+
+    // Receiver thread -> ring buffer -> this (processor) thread.
+    let (tx, mut rx) = ringbuf::channel::<Datagram>(args.ring_capacity);
+    let stop = Arc::new(AtomicBool::new(false));
+    let receiver = {
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("receiver".into())
+            .spawn(move || receiver::run(socket, tx, stop))?
+    };
+
+    let start = Instant::now();
+    let report_every = Duration::from_secs_f64(args.report_every);
     let mut last_report = start;
     let mut last_tick = start;
 
     loop {
-        match socket.recv_from(&mut buf) {
-            Ok((n, _from)) => {
-                // Errors are already counted inside the fleet; nothing more to do.
-                let _ = fleet.ingest(&buf[..n], Instant::now());
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(e) => return Err(e),
+        // Drain the ring completely before judging health. After a pause,
+        // it holds packets from every node; judging after only some of them
+        // would call the others STALE.
+        let mut idle = true;
+        while let Some(d) = rx.pop() {
+            idle = false;
+            // Errors are counted inside the fleet; nothing more to do.
+            let _ = fleet.ingest(d.payload(), d.at);
         }
 
         // Check health regularly, packet or not: a node that has gone silent
         // only shows up as time passing, never as a packet.
         let now = Instant::now();
         if now.duration_since(last_tick) >= TICK_EVERY {
-            // Catch up on everything already waiting at the socket first.
-            // If this process was paused (OS scheduling, a debugger), the
-            // socket holds packets from every node; judging health after
-            // reading only one of them would call all the others STALE.
-            drain(&socket, &mut fleet, &mut buf)?;
-            fleet.tick(Instant::now());
+            fleet.tick(now);
             last_tick = now;
         }
         for event in fleet.drain_events() {
@@ -118,50 +126,47 @@ fn run(args: &Args) -> std::io::Result<()> {
         }
 
         if now.duration_since(last_report) >= report_every {
-            print_report(&mut fleet, now, now.duration_since(last_report));
+            print_report(&mut fleet, rx.stats(), now, now.duration_since(last_report));
             last_report = now;
         }
         if args
             .duration
-            .is_some_and(|d| start.elapsed().as_secs_f64() >= d)
+            .is_some_and(|d| now.duration_since(start).as_secs_f64() >= d)
         {
-            println!("\nfinal:");
-            print_report(&mut fleet, now, now.duration_since(last_report));
-            return Ok(());
+            break;
+        }
+        if idle {
+            // Nothing to do: nap instead of spinning a core at 100%. Adds at
+            // most ~1 ms of latency; packets wait safely in the ring.
+            thread::sleep(IDLE_NAP);
         }
     }
+
+    stop.store(true, Ordering::Relaxed);
+    let rx_stats = match receiver.join() {
+        Ok(r) => r?,
+        Err(_) => return Err(std::io::Error::other("receiver thread panicked")),
+    };
+    let now = Instant::now();
+    println!(
+        "
+final:"
+    );
+    print_report(&mut fleet, rx.stats(), now, now.duration_since(last_report));
+    println!(
+        "receiver: {} datagrams, {} survivable socket errors",
+        rx_stats.datagrams, rx_stats.socket_errors
+    );
+    Ok(())
 }
 
 /// How often node health is re-evaluated.
 const TICK_EVERY: Duration = Duration::from_millis(10);
 
-/// Most datagrams read in one catch-up. Bounded so a flood of traffic can't
-/// keep the loop draining forever and starve the health checks.
-const MAX_DRAIN: usize = 4096;
+/// How long the processor sleeps when the ring is empty.
+const IDLE_NAP: Duration = Duration::from_millis(1);
 
-/// Reads every datagram already queued at the socket, without waiting.
-fn drain(socket: &UdpSocket, fleet: &mut Fleet, buf: &mut [u8]) -> std::io::Result<()> {
-    socket.set_nonblocking(true)?;
-    let mut result = Ok(());
-    for _ in 0..MAX_DRAIN {
-        match socket.recv_from(buf) {
-            Ok((n, _from)) => {
-                let _ = fleet.ingest(&buf[..n], Instant::now());
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
-    }
-    // Back to blocking with the read timeout set at startup, even if a read
-    // failed, so the main loop's behavior doesn't change.
-    socket.set_nonblocking(false)?;
-    result
-}
-
-fn print_report(fleet: &mut Fleet, now: Instant, interval: Duration) {
+fn print_report(fleet: &mut Fleet, ring: ringbuf::Stats, now: Instant, interval: Duration) {
     // The final report can follow a regular one within the same instant;
     // don't divide by zero.
     let secs = interval.as_secs_f64();
@@ -215,6 +220,10 @@ fn print_report(fleet: &mut Fleet, now: Instant, interval: Duration) {
         );
         node.interval_packets = 0;
     }
+    println!(
+        "ring buffer: {}/{} queued, {} oldest dropped, {} newest dropped",
+        ring.len, ring.capacity, ring.evicted, ring.rejected
+    );
     let e = fleet.decode_errors;
     if e.total() > 0 {
         println!(

@@ -1,0 +1,24 @@
+[package]
+name = "ringbuf"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lock-free single-producer single-consumer ring buffer that drops the oldest item when full"
+
+[dependencies]
+
+# loom replaces the std atomics with versions that explore every possible
+# thread interleaving. Only compiled with RUSTFLAGS="--cfg loom".
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+criterion = "0.8.2"
+crossbeam-queue = "0.3.14"
+
+[[bench]]
+name = "throughput"
+harness = false

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/node", "crates/ground"]
+members = ["crates/proto", "crates/ringbuf", "crates/node", "crates/ground"]
 
 [workspace.package]
 edition = "2021"
@@ -8,11 +8,17 @@ license = "MIT"
 
 [workspace.dependencies]
 proto = { path = "crates/proto" }
+ringbuf = { path = "crates/ringbuf" }
 clap = { version = "4", features = ["derive"] }
 rand = "0.8"
 rand_chacha = "0.3"
 crc32fast = { version = "1", default-features = false }
 proptest = "1"
+loom = "0.7"
+
+[workspace.lints.rust]
+# `--cfg loom` is set by hand for the loom tests; tell rustc it is expected.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
