@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 
-use proto::{channel, decode, Body, DecodeError, Samples, SeqStats, SeqStatus, SeqWindow};
+use proto::{
+    channel, decode, AckStatus, Body, Command, DecodeError, Samples, SeqStats, SeqStatus, SeqWindow,
+};
 
 use crate::health::{Health, HealthConfig, HealthMonitor};
 use crate::limits::{Level, LimitMonitor, Limits, DEFAULT_LIMITS};
@@ -36,6 +38,38 @@ pub enum Event {
         to: Level,
         value: f32,
     },
+    /// The operator sent a command (first attempt).
+    CommandSent {
+        node: u16,
+        cmd_id: u32,
+        command: Command,
+    },
+    /// The node acknowledged a command.
+    CommandAcked {
+        node: u16,
+        cmd_id: u32,
+        command: Command,
+        status: AckStatus,
+        attempts: u32,
+        /// From the first send to the ack, in ms.
+        rtt_ms: f64,
+    },
+    /// No ack after every retry. The command may still have run: only the
+    /// acks might have been lost.
+    CommandFailed {
+        node: u16,
+        cmd_id: u32,
+        command: Command,
+        attempts: u32,
+    },
+}
+
+/// A command as an operator would type it.
+pub fn describe(command: Command) -> String {
+    match command {
+        Command::SetRate(hz) => format!("SET_RATE {hz}"),
+        Command::SafeMode => "SAFE_MODE".to_string(),
+    }
 }
 
 impl fmt::Display for Event {
@@ -62,8 +96,50 @@ impl fmt::Display for Event {
                     channel::name(*ch)
                 )
             }
+            Event::CommandSent {
+                node,
+                cmd_id,
+                command,
+            } => write!(f, "node {node}: command #{cmd_id} {} sent", describe(*command)),
+            Event::CommandAcked {
+                node,
+                cmd_id,
+                command,
+                status,
+                attempts,
+                rtt_ms,
+            } => {
+                let verdict = match status {
+                    AckStatus::Accepted => "ACCEPTED",
+                    AckStatus::Rejected => "REJECTED",
+                };
+                write!(
+                    f,
+                    "node {node}: command #{cmd_id} {} {verdict} after {attempts} attempt(s), {rtt_ms:.1} ms",
+                    describe(*command)
+                )
+            }
+            Event::CommandFailed {
+                node,
+                cmd_id,
+                command,
+                attempts,
+            } => write!(
+                f,
+                "node {node}: command #{cmd_id} {} NO ACK after {attempts} attempts (may or may not have run)",
+                describe(*command)
+            ),
         }
     }
+}
+
+/// What `Fleet::ingest` learned from a packet that decoded cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Received {
+    pub node: u16,
+    pub status: Ingest,
+    /// The ack it carried, if it was an ack from the node's current session.
+    pub ack: Option<(u32, AckStatus)>,
 }
 
 /// What happened to a packet that decoded cleanly.
@@ -223,8 +299,14 @@ impl Fleet {
         self.events.drain(..)
     }
 
+    /// Records an event that didn't come from `ingest` or `tick` (the
+    /// uplink's), so every event reaches the log in one ordered stream.
+    pub fn push_event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+
     /// Handles one received datagram.
-    pub fn ingest(&mut self, bytes: &[u8], now: Instant) -> Result<Ingest, DecodeError> {
+    pub fn ingest(&mut self, bytes: &[u8], now: Instant) -> Result<Received, DecodeError> {
         let packet = decode(bytes).inspect_err(|e| self.decode_errors.count(*e))?;
         let h = packet.header;
         let id = h.node_id;
@@ -250,7 +332,11 @@ impl Fleet {
         if h.session != node.session {
             if node.is_retired(h.session) {
                 node.retired_session_packets += 1;
-                return Ok(Ingest::RetiredSession);
+                return Ok(Received {
+                    node: id,
+                    status: Ingest::RetiredSession,
+                    ack: None,
+                });
             }
             // An unknown session can only come from a node that started
             // again: the CRC already proved the header wasn't corrupted.
@@ -270,6 +356,7 @@ impl Fleet {
 
         node.last_seen = now;
         node.interval_packets += 1;
+        let mut ack = None;
         match packet.body {
             Body::Telemetry(samples) => {
                 node.telemetry_packets += 1;
@@ -299,14 +386,21 @@ impl Fleet {
                     node.health.on_heartbeat(now);
                 }
             }
-            // The uplink isn't built yet (week 5); acks are counted as packets only.
-            Body::Command { .. } | Body::Ack { .. } => {}
+            // Duplicated acks are passed on too: the uplink ignores acks for
+            // commands it is no longer waiting for.
+            Body::Ack { cmd_id, status } => ack = Some((cmd_id, status)),
+            // Nodes don't send commands; one arriving here is ignored.
+            Body::Command { .. } => {}
         }
 
         if let Some((from, to)) = node.health.update(now, node.window.stats()) {
             events.push(Event::Health { node: id, from, to });
         }
-        Ok(Ingest::Seq(status))
+        Ok(Received {
+            node: id,
+            status: Ingest::Seq(status),
+            ack,
+        })
     }
 
     /// Re-evaluates every node's health. Call regularly even with no traffic:
@@ -400,7 +494,7 @@ mod tests {
         f.ingest(&bytes(1, 0, 10.0), now).unwrap();
         f.ingest(&bytes(1, 2, 30.0), now).unwrap();
         assert_eq!(
-            f.ingest(&bytes(1, 1, 20.0), now).unwrap(),
+            f.ingest(&bytes(1, 1, 20.0), now).unwrap().status,
             Ingest::Seq(SeqStatus::Late)
         );
         assert_eq!(
@@ -437,7 +531,8 @@ mod tests {
         for seq in 0..100 {
             let r = f
                 .ingest(&telemetry(1, 0xB, seq, channel::ALTITUDE_M, 0.0), now)
-                .unwrap();
+                .unwrap()
+                .status;
             assert!(matches!(
                 r,
                 Ingest::Seq(SeqStatus::First | SeqStatus::New { .. })
@@ -473,7 +568,7 @@ mod tests {
             .unwrap();
         // A delayed packet from session A shows up after the restart.
         assert_eq!(
-            f.ingest(&bytes(1, 501, 0.0), now).unwrap(),
+            f.ingest(&bytes(1, 501, 0.0), now).unwrap().status,
             Ingest::RetiredSession
         );
         let n = &f.nodes[&1];

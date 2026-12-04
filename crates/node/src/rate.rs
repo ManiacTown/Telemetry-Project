@@ -43,6 +43,11 @@ impl RateLoop {
         self.period
     }
 
+    pub fn set_rate(&mut self, hz: u32) {
+        self.period = Duration::from_secs(1) / hz.max(1);
+        self.next = Instant::now() + self.period;
+    }
+
     pub fn stats(&self) -> RateStats {
         self.stats
     }

@@ -22,6 +22,7 @@ pub struct Vehicle {
     pub battery_v: f64,
     pub temperature_c: f64,
     pub overheating: bool,
+    pub engine_cut: bool,
 }
 
 impl Default for Vehicle {
@@ -35,13 +36,14 @@ impl Default for Vehicle {
             battery_v: 16.8,
             temperature_c: AMBIENT_C,
             overheating: false,
+            engine_cut: false,
         }
     }
 }
 
 impl Vehicle {
     pub fn burning(&self) -> bool {
-        self.propellant_kg > 0.0
+        !self.engine_cut && self.propellant_kg > 0.0
     }
 
     /// Advances the simulation by `dt` seconds (semi-implicit Euler).
@@ -165,5 +167,17 @@ mod tests {
         let n = 20_000;
         let mean = (0..n).map(|_| gaussian(&mut rng)).sum::<f64>() / n as f64;
         assert!(mean.abs() < 0.03, "mean {mean}");
+    }
+
+    #[test]
+    fn engine_cut_stops_thrust_and_keeps_propellant() {
+        let mut v = fly(10.0);
+        v.engine_cut = true;
+        let fuel = v.propellant_kg;
+        for _ in 0..100 {
+            v.step(0.01);
+        }
+        assert!(v.accel_mps2 < 0.0, "coasting: {}", v.accel_mps2);
+        assert_eq!(v.propellant_kg, fuel);
     }
 }

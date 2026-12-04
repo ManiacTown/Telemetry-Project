@@ -1,4 +1,11 @@
 pub mod fleet;
 pub mod health;
 pub mod limits;
+pub mod operator;
+pub mod processor;
 pub mod receiver;
+pub mod record;
+pub mod recorder;
+pub mod replay;
+pub mod report;
+pub mod uplink;

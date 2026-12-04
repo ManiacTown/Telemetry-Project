@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/ringbuf", "crates/node", "crates/ground"]
+members = ["crates/proto", "crates/ringbuf", "crates/node", "crates/ground", "crates/replay"]
 
 [workspace.package]
 edition = "2021"

@@ -1,16 +1,20 @@
-use std::net::UdpSocket;
+use std::fs::File;
+use std::io::BufWriter;
+use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use ground::fleet::Fleet;
 use ground::health::HealthConfig;
-use ground::limits::DEFAULT_LIMITS;
+use ground::processor::Processor;
 use ground::receiver::{self, Datagram};
-use proto::channel;
+use ground::record::{self, Record, Settings};
+use ground::uplink::UplinkConfig;
+use ground::{operator, recorder, report};
+use ringbuf::Producer;
 
 #[derive(Parser, Debug)]
 #[command(about = "Ground station for telemetry-rs")]
@@ -24,6 +28,9 @@ struct Args {
     /// Seconds between status reports.
     #[arg(long, default_value_t = 1.0)]
     report_every: f64,
+    /// Record everything to this file, for `replay`.
+    #[arg(long)]
+    record: Option<std::path::PathBuf>,
     /// A node with no fresh telemetry for this many ms is STALE.
     #[arg(long, default_value_t = 500)]
     stale_ms: u64,
@@ -63,6 +70,16 @@ fn percent(s: &str) -> Result<f64, String> {
     }
 }
 
+/// How often node health is re-evaluated and command retries are checked.
+const TICK_EVERY: Duration = Duration::from_millis(10);
+
+/// How long the processor sleeps when there's nothing to do.
+const IDLE_NAP: Duration = Duration::from_millis(1);
+
+/// Records the recorder's ring holds. Packets arrive at ~100/s per node, so
+/// this is many seconds of slack for a slow disk.
+const RECORD_RING: usize = 16_384;
+
 fn main() -> ExitCode {
     let args = Args::parse();
     match run(&args) {
@@ -74,23 +91,55 @@ fn main() -> ExitCode {
     }
 }
 
+/// This run's session ID, so nodes can tell a restarted ground's command IDs
+/// (which start over at 1) from repeats. Doesn't need to be secret, only
+/// different each run: the clock's nanoseconds mixed with the process ID.
+fn ground_session() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    nanos ^ std::process::id().rotate_left(16)
+}
+
+fn join<T>(h: thread::JoinHandle<std::io::Result<T>>, name: &str) -> std::io::Result<T> {
+    match h.join() {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::other(format!("{name} thread panicked"))),
+    }
+}
+
+/// Hands a record to the recorder, if recording.
+fn record(tx: &mut Option<Producer<Record>>, r: Option<Record>) {
+    if let (Some(tx), Some(r)) = (tx.as_mut(), r) {
+        // The ring counts its own drops.
+        let _ = tx.push(r);
+    }
+}
+
 fn run(args: &Args) -> std::io::Result<()> {
     let socket = UdpSocket::bind(&args.listen)?;
     println!("ground station listening on {}", socket.local_addr()?);
+    let send_socket = socket.try_clone()?;
 
-    let health = HealthConfig {
-        stale_after: Duration::from_millis(args.stale_ms),
-        lost_after: Duration::from_millis(args.lost_ms),
-        max_late_us: (args.late_ms * 1000.0) as f32,
-        late_enter: args.late_pct / 100.0,
-        late_exit: args.late_pct / 200.0,
-        ..HealthConfig::default()
+    let settings = Settings {
+        health: HealthConfig {
+            stale_after: Duration::from_millis(args.stale_ms),
+            lost_after: Duration::from_millis(args.lost_ms),
+            max_late_us: (args.late_ms * 1000.0) as f32,
+            late_enter: args.late_pct / 100.0,
+            late_exit: args.late_pct / 200.0,
+            ..HealthConfig::default()
+        },
+        uplink: UplinkConfig::default(),
+        session: ground_session(),
     };
-    let mut fleet = Fleet::with_config(health, DEFAULT_LIMITS);
+    let start = Instant::now();
+    let mut processor = Processor::new(settings, start);
+    let stop = Arc::new(AtomicBool::new(false));
 
     // Receiver thread -> ring buffer -> this (processor) thread.
     let (tx, mut rx) = ringbuf::channel::<Datagram>(args.ring_capacity);
-    let stop = Arc::new(AtomicBool::new(false));
     let receiver = {
         let stop = Arc::clone(&stop);
         thread::Builder::new()
@@ -98,11 +147,39 @@ fn run(args: &Args) -> std::io::Result<()> {
             .spawn(move || receiver::run(socket, tx, stop))?
     };
 
-    let start = Instant::now();
+    // This thread -> ring buffer -> recorder thread -> file.
+    let (mut rec_tx, recorder) = match &args.record {
+        Some(path) => {
+            let file = BufWriter::new(File::create(path)?);
+            let writer = record::Writer::new(file, &settings)?;
+            let (tx, rx) = ringbuf::channel::<Record>(RECORD_RING);
+            let stop = Arc::clone(&stop);
+            let h = thread::Builder::new()
+                .name("recorder".into())
+                .spawn(move || recorder::run(writer, rx, stop))?;
+            println!("recording to {}", path.display());
+            (Some(tx), Some(h))
+        }
+        None => (None, None),
+    };
+
+    // Operator commands from stdin. Not joined: it may be blocked reading a
+    // terminal, and it ends by itself when the station's channel closes.
+    let (order_tx, orders) = mpsc::channel();
+    operator::spawn_stdin(start, order_tx)?;
+
+    let mut send = |addr: SocketAddr, bytes: &[u8]| {
+        // A send can fail if the node's address is gone; the uplink's
+        // retries and failure report cover it.
+        let _ = send_socket.send_to(bytes, addr);
+    };
+
     let report_every = Duration::from_secs_f64(args.report_every);
     let mut last_report = start;
     let mut last_tick = start;
 
+    // The order of calls below is the order they are recorded in, and so the
+    // order replay repeats them in.
     loop {
         // Drain the ring completely before judging health. After a pause,
         // it holds packets from every node; judging after only some of them
@@ -110,23 +187,50 @@ fn run(args: &Args) -> std::io::Result<()> {
         let mut idle = true;
         while let Some(d) = rx.pop() {
             idle = false;
-            // Errors are counted inside the fleet; nothing more to do.
-            let _ = fleet.ingest(d.payload(), d.at);
+            processor.on_packet(d.at, Some(d.from), d.payload());
+            record(&mut rec_tx, Record::packet(processor.ns(d.at), d.payload()));
         }
 
-        // Check health regularly, packet or not: a node that has gone silent
-        // only shows up as time passing, never as a packet.
+        while let Ok(order) = orders.try_recv() {
+            let now = Instant::now();
+            match processor.submit(order.node, order.command, now, &mut send) {
+                Ok(()) => record(
+                    &mut rec_tx,
+                    Some(Record::Command {
+                        t_ns: processor.ns(now),
+                        node: order.node,
+                        command: order.command,
+                    }),
+                ),
+                Err(e) => eprintln!("command not sent: {e}"),
+            }
+        }
+
+        // Check health and retries regularly, packet or not: a node that has
+        // gone silent only shows up as time passing, never as a packet.
         let now = Instant::now();
         if now.duration_since(last_tick) >= TICK_EVERY {
-            fleet.tick(now);
+            processor.on_tick(now, &mut send);
+            record(
+                &mut rec_tx,
+                Some(Record::Tick {
+                    t_ns: processor.ns(now),
+                }),
+            );
             last_tick = now;
         }
-        for event in fleet.drain_events() {
+        for event in processor.drain_events() {
             println!("[{:9.3}s] {event}", now.duration_since(start).as_secs_f64());
         }
 
         if now.duration_since(last_report) >= report_every {
-            print_report(&mut fleet, rx.stats(), now, now.duration_since(last_report));
+            print_status(
+                &mut processor,
+                &rx.stats(),
+                rec_tx.as_ref(),
+                now,
+                last_report,
+            );
             last_report = now;
         }
         if args
@@ -142,93 +246,63 @@ fn run(args: &Args) -> std::io::Result<()> {
         }
     }
 
-    stop.store(true, Ordering::Relaxed);
-    let rx_stats = match receiver.join() {
-        Ok(r) => r?,
-        Err(_) => return Err(std::io::Error::other("receiver thread panicked")),
-    };
+    // Release: the recorder must see every record pushed above once it sees
+    // the flag (see recorder::run).
+    stop.store(true, Ordering::Release);
+    let rx_stats = join(receiver, "receiver")?;
+    let rec_stats = recorder.map(|h| join(h, "recorder")).transpose()?;
+
     let now = Instant::now();
-    println!(
-        "
-final:"
+    println!("\nfinal:");
+    print_status(
+        &mut processor,
+        &rx.stats(),
+        rec_tx.as_ref(),
+        now,
+        last_report,
     );
-    print_report(&mut fleet, rx.stats(), now, now.duration_since(last_report));
     println!(
         "receiver: {} datagrams, {} survivable socket errors",
         rx_stats.datagrams, rx_stats.socket_errors
     );
+    if let (Some(s), Some(tx)) = (rec_stats, rec_tx.as_ref()) {
+        let dropped = tx.stats().evicted + tx.stats().rejected;
+        println!(
+            "recorder: {} records written{}",
+            s.records,
+            if dropped > 0 {
+                format!(", {dropped} DROPPED (recording incomplete)")
+            } else {
+                String::new()
+            }
+        );
+    }
     Ok(())
 }
 
-/// How often node health is re-evaluated.
-const TICK_EVERY: Duration = Duration::from_millis(10);
-
-/// How long the processor sleeps when the ring is empty.
-const IDLE_NAP: Duration = Duration::from_millis(1);
-
-fn print_report(fleet: &mut Fleet, ring: ringbuf::Stats, now: Instant, interval: Duration) {
-    // The final report can follow a regular one within the same instant;
-    // don't divide by zero.
-    let secs = interval.as_secs_f64();
+fn print_status(
+    processor: &mut Processor,
+    ring: &ringbuf::Stats,
+    recorder: Option<&Producer<Record>>,
+    now: Instant,
+    last_report: Instant,
+) {
+    report::print_table(&mut processor.fleet, now, now.duration_since(last_report));
     println!(
-        "\n{:>4} {:>8} {:>3} {:>8} {:>9} {:>7} {:>7} {:>5} {:>5} {:>5} {:>10} {:>9} {:>6} {:>9}  alarms",
-        "node",
-        "state",
-        "rst",
-        "pkt/s",
-        "received",
-        "lost",
-        "loss%",
-        "dup",
-        "late",
-        "old",
-        "alt m",
-        "vel m/s",
-        "temp C",
-        "silent ms"
+        "ring buffer: {}/{} queued, {} oldest dropped, {} newest dropped | commands pending: {}",
+        ring.len,
+        ring.capacity,
+        ring.evicted,
+        ring.rejected,
+        processor.uplink.pending()
     );
-    for (id, node) in fleet.nodes.iter_mut() {
-        let s = node.total_stats();
-        let t = &node.last_telemetry;
-        let alarms: Vec<String> = node
-            .alarms
-            .iter()
-            .filter(|m| m.level.is_alarm())
-            .map(|m| format!("{} {}", channel::name(m.limits.channel), m.level))
-            .collect();
-        println!(
-            "{:>4} {:>8} {:>3} {:>8.1} {:>9} {:>7} {:>7.2} {:>5} {:>5} {:>5} {:>10.1} {:>9.1} {:>6.1} {:>9}  {}",
-            id,
-            node.health.state().to_string(),
-            node.restarts,
-            if secs > 0.0 {
-                node.interval_packets as f64 / secs
-            } else {
-                0.0
-            },
-            s.received,
-            s.lost(),
-            s.loss_ratio() * 100.0,
-            s.duplicates,
-            s.late,
-            s.too_old,
-            t.get(channel::ALTITUDE_M).unwrap_or(f32::NAN),
-            t.get(channel::VELOCITY_MPS).unwrap_or(f32::NAN),
-            t.get(channel::TEMPERATURE_C).unwrap_or(f32::NAN),
-            now.duration_since(node.last_seen).as_millis(),
-            alarms.join(", "),
-        );
-        node.interval_packets = 0;
-    }
-    println!(
-        "ring buffer: {}/{} queued, {} oldest dropped, {} newest dropped",
-        ring.len, ring.capacity, ring.evicted, ring.rejected
-    );
-    let e = fleet.decode_errors;
-    if e.total() > 0 {
-        println!(
-            "decode errors: crc {} magic {} version {} truncated {} trailing {} malformed {}",
-            e.bad_crc, e.bad_magic, e.bad_version, e.truncated, e.trailing, e.malformed
-        );
+    if let Some(r) = recorder {
+        let s = r.stats();
+        if s.evicted + s.rejected > 0 {
+            println!(
+                "RECORDER BEHIND: {} records dropped",
+                s.evicted + s.rejected
+            );
+        }
     }
 }

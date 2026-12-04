@@ -1,17 +1,20 @@
-//! Simulated vehicle node. Runs the physics model at a fixed rate and streams
-//! telemetry (plus a 1 Hz heartbeat) to the ground station over UDP.
+//! Simulated vehicle node. Runs the physics model at a fixed rate, streams
+//! telemetry (plus a 1 Hz heartbeat) to the ground station over UDP, and
+//! runs commands from the ground (each exactly once, each acknowledged).
 //!
 //!     cargo run --release --bin node -- --id 1 --drop-rate 0.05
 
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use node::commands::{Action, CommandHandler};
 use node::faults::{FaultConfig, FaultStats, Faults};
 use node::{rate::RateLoop, sim::Vehicle};
-use proto::{channel, encode, Body, Header, Packet, MAX_PACKET_LEN};
-use rand::SeedableRng;
+use proto::{channel, decode, encode, Body, Header, Packet, MAX_PACKET_LEN};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 #[derive(Parser, Debug)]
@@ -59,7 +62,15 @@ struct Args {
     /// temperature climbs past the ground's red limit.
     #[arg(long, value_parser = seconds)]
     overheat_after: Option<Duration>,
+    /// Fault: fraction of incoming commands to drop (uplink loss). Outgoing
+    /// acks are dropped by --drop-rate like any other packet.
+    #[arg(long, default_value_t = 0.0, value_parser = probability)]
+    uplink_drop_rate: f64,
 }
+
+/// Telemetry rate in safe mode: enough to watch the vehicle, little enough
+/// to spare a struggling link.
+const SAFE_MODE_HZ: u32 = 10;
 
 /// Parses a probability for clap, so a bad value is rejected with a usage
 /// message before anything runs.
@@ -122,6 +133,9 @@ fn in_window(t: Duration, start: Option<Duration>, length: Option<Duration>) -> 
 fn run(args: &Args) -> std::io::Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(&args.ground)?;
+    // Commands are checked once per tick without waiting: the control loop
+    // must never block on the network.
+    socket.set_nonblocking(true)?;
 
     // Sensor noise is seeded (repeatable runs). The session ID deliberately
     // isn't: it comes from the OS, so that a restarted node with the same
@@ -140,9 +154,16 @@ fn run(args: &Args) -> std::io::Result<()> {
         rng_seed,
     );
 
+    // Uplink loss has its own stream, like every other fault.
+    let mut uplink_rng = ChaCha8Rng::seed_from_u64(rng_seed);
+    uplink_rng.set_stream(6);
+    let mut commands = CommandHandler::new();
+    let mut rx_buf = [0u8; MAX_PACKET_LEN + 1];
+
     let mut vehicle = Vehicle::default();
-    let mut rate = RateLoop::new(args.rate);
-    let dt = rate.period().as_secs_f64();
+    let mut hz = args.rate;
+    let mut rate = RateLoop::new(hz);
+    let mut dt = rate.period().as_secs_f64();
     let start = Instant::now();
     let mut seq: u32 = 0;
     let mut stats = SendStats::default();
@@ -165,10 +186,68 @@ fn run(args: &Args) -> std::io::Result<()> {
         // from a real network queue.
         faults.release_due(now, &mut |b| transmit(&socket, &mut stats, b));
 
+        // Commands from the ground, then their acks (sent below with the
+        // telemetry, through the same fault injector).
+        // `const { None }`: Body is not Copy, so `[None; N]` would not compile.
+        let mut acks: [Option<Body>; MAX_COMMANDS_PER_TICK] =
+            [const { None }; MAX_COMMANDS_PER_TICK];
+        for ack in acks.iter_mut() {
+            let n = match socket.recv(&mut rx_buf) {
+                Ok(n) => n,
+                // Nothing waiting (the normal case).
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // On Windows, an ICMP "port unreachable" from an earlier send
+                // (ground not running) surfaces here. Not a command; go on.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(e),
+            };
+            // Anything that doesn't decode, isn't a command, or isn't for us
+            // is ignored: the uplink is network input like any other.
+            let Ok(packet) = decode(&rx_buf[..n]) else {
+                continue;
+            };
+            let Body::Command { cmd_id, command } = packet.body else {
+                continue;
+            };
+            if packet.header.node_id != args.id {
+                continue;
+            }
+            if args.uplink_drop_rate > 0.0 && uplink_rng.gen::<f64>() < args.uplink_drop_rate {
+                continue;
+            }
+            let outcome = commands.handle(packet.header.session, cmd_id, command);
+            match outcome.action {
+                Some(Action::SetRate(new_hz)) => {
+                    hz = new_hz;
+                    rate.set_rate(hz);
+                    dt = rate.period().as_secs_f64();
+                }
+                Some(Action::SafeMode) => {
+                    vehicle.engine_cut = true;
+                    hz = hz.min(SAFE_MODE_HZ);
+                    rate.set_rate(hz);
+                    dt = rate.period().as_secs_f64();
+                }
+                None => {}
+            }
+            if outcome.action.is_some() {
+                println!(
+                    "node {} t={:.1}s: command #{cmd_id} {command:?} -> {:?}, now {hz} Hz",
+                    args.id,
+                    t.as_secs_f64(),
+                    outcome.status
+                );
+            }
+            *ack = Some(Body::Ack {
+                cmd_id,
+                status: outcome.status,
+            });
+        }
+
         // Telemetry every tick (unless stalled), heartbeat once a second. A
         // fixed-size array, not a Vec, so the loop never allocates.
         let stalled = in_window(t, args.stall_after, args.stall_for);
-        let heartbeat_due = tick % u64::from(args.rate) == 0;
+        let heartbeat_due = tick % u64::from(hz) == 0;
         let telemetry = (!stalled).then(|| {
             let mut samples = vehicle.read_sensors(&mut rng);
             let late_us = rate.stats().last_late.as_micros() as f32;
@@ -178,7 +257,7 @@ fn run(args: &Args) -> std::io::Result<()> {
         });
         let bodies = [telemetry, heartbeat_due.then_some(Body::Heartbeat)];
 
-        for body in bodies.into_iter().flatten() {
+        for body in acks.into_iter().chain(bodies).flatten() {
             let header = Header {
                 node_id: args.id,
                 session,
@@ -196,7 +275,7 @@ fn run(args: &Args) -> std::io::Result<()> {
         }
 
         if last_report.elapsed() >= Duration::from_secs(5) {
-            report(args.id, &vehicle, &stats, &faults.stats(), &rate);
+            report(args.id, &vehicle, &stats, &faults.stats(), &rate, &commands);
             last_report = Instant::now();
         }
         if args.duration.is_some_and(|d| t.as_secs_f64() >= d) {
@@ -204,15 +283,27 @@ fn run(args: &Args) -> std::io::Result<()> {
         }
     }
     faults.flush(&mut |b| transmit(&socket, &mut stats, b));
-    report(args.id, &vehicle, &stats, &faults.stats(), &rate);
+    report(args.id, &vehicle, &stats, &faults.stats(), &rate, &commands);
     Ok(())
 }
 
-fn report(id: u16, v: &Vehicle, s: &SendStats, f: &FaultStats, rate: &RateLoop) {
+/// Most commands read per tick. Bounds the work a burst of uplink traffic
+/// can add to one tick, and lets the acks live in a fixed-size array.
+const MAX_COMMANDS_PER_TICK: usize = 8;
+
+fn report(
+    id: u16,
+    v: &Vehicle,
+    s: &SendStats,
+    f: &FaultStats,
+    rate: &RateLoop,
+    c: &CommandHandler,
+) {
     let r = rate.stats();
     println!(
         "node {id} t={:6.1}s alt={:8.1}m vel={:7.1}m/s temp={:5.1}C | sent {} send_err {} | \
          injected: drop {} dup {} reorder {} corrupt {} delay {} | \
+         commands: ran {} repeats {} rejected {} | \
          ticks {} missed {} skipped {} late mean {:?} max {:?}",
         v.time_s,
         v.altitude_m,
@@ -225,6 +316,9 @@ fn report(id: u16, v: &Vehicle, s: &SendStats, f: &FaultStats, rate: &RateLoop) 
         f.reordered,
         f.corrupted,
         f.delayed,
+        c.executed,
+        c.repeats,
+        c.rejected,
         r.ticks,
         r.misses,
         r.skipped,
