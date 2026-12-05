@@ -1,19 +1,22 @@
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
+use ground::dashboard::{self, Snapshot};
+use ground::fleet::Event;
 use ground::health::HealthConfig;
 use ground::processor::Processor;
 use ground::receiver::{self, Datagram};
 use ground::record::{self, Record, Settings};
 use ground::uplink::UplinkConfig;
-use ground::{operator, recorder, report};
+use ground::{demo, operator, recorder, report};
 use ringbuf::Producer;
 
 #[derive(Parser, Debug)]
@@ -31,6 +34,12 @@ struct Args {
     /// Record everything to this file, for `replay`.
     #[arg(long)]
     record: Option<std::path::PathBuf>,
+    /// Start six simulated nodes and run a scripted fault scenario.
+    #[arg(long)]
+    demo: bool,
+    /// Print the event log and a status table instead of the dashboard.
+    #[arg(long)]
+    plain: bool,
     /// A node with no fresh telemetry for this many ms is STALE.
     #[arg(long, default_value_t = 500)]
     stale_ms: u64,
@@ -76,6 +85,9 @@ const TICK_EVERY: Duration = Duration::from_millis(10);
 /// How long the processor sleeps when there's nothing to do.
 const IDLE_NAP: Duration = Duration::from_millis(1);
 
+/// How often the processor publishes a snapshot for the dashboard.
+const SNAPSHOT_EVERY: Duration = Duration::from_millis(100);
+
 /// Records the recorder's ring holds. Packets arrive at ~100/s per node, so
 /// this is many seconds of slack for a slow disk.
 const RECORD_RING: usize = 16_384;
@@ -119,8 +131,12 @@ fn record(tx: &mut Option<Producer<Record>>, r: Option<Record>) {
 
 fn run(args: &Args) -> std::io::Result<()> {
     let socket = UdpSocket::bind(&args.listen)?;
-    println!("ground station listening on {}", socket.local_addr()?);
+    let port = socket.local_addr()?.port();
     let send_socket = socket.try_clone()?;
+    let tui = !args.plain && std::io::stdout().is_terminal();
+    if !tui {
+        println!("ground station listening on {}", socket.local_addr()?);
+    }
 
     let settings = Settings {
         health: HealthConfig {
@@ -157,16 +173,40 @@ fn run(args: &Args) -> std::io::Result<()> {
             let h = thread::Builder::new()
                 .name("recorder".into())
                 .spawn(move || recorder::run(writer, rx, stop))?;
-            println!("recording to {}", path.display());
+            if !tui {
+                println!("recording to {}", path.display());
+            }
             (Some(tx), Some(h))
         }
         None => (None, None),
     };
 
-    // Operator commands from stdin. Not joined: it may be blocked reading a
-    // terminal, and it ends by itself when the station's channel closes.
+    // Operator commands: typed into the dashboard, or read from stdin. The
+    // stdin reader isn't joined: it may be blocked on a terminal read, and it
+    // ends by itself once the station's end of the channel is gone.
     let (order_tx, orders) = mpsc::channel();
-    operator::spawn_stdin(start, order_tx)?;
+    let shared = Arc::new(Mutex::new(Snapshot {
+        recording: args.record.as_ref().map(|p| p.display().to_string()),
+        ..Snapshot::default()
+    }));
+    let dashboard = if tui {
+        let (shared, orders, stop) = (Arc::clone(&shared), order_tx.clone(), Arc::clone(&stop));
+        Some(
+            thread::Builder::new()
+                .name("dashboard".into())
+                .spawn(move || dashboard::run(shared, orders, stop))?,
+        )
+    } else {
+        operator::spawn_stdin(start, order_tx.clone())?;
+        None
+    };
+    let demo = if args.demo {
+        let ground = format!("127.0.0.1:{port}");
+        Some(demo::start(ground, start, order_tx, Arc::clone(&stop))?)
+    } else {
+        drop(order_tx);
+        None
+    };
 
     let mut send = |addr: SocketAddr, bytes: &[u8]| {
         // A send can fail if the node's address is gone; the uplink's
@@ -177,6 +217,12 @@ fn run(args: &Args) -> std::io::Result<()> {
     let report_every = Duration::from_secs_f64(args.report_every);
     let mut last_report = start;
     let mut last_tick = start;
+    let mut last_snapshot = start;
+    let mut snapshot = Snapshot {
+        recording: args.record.as_ref().map(|p| p.display().to_string()),
+        ..Snapshot::default()
+    };
+    let mut command_rtt: BTreeMap<u16, f64> = BTreeMap::new();
 
     // The order of calls below is the order they are recorded in, and so the
     // order replay repeats them in.
@@ -202,6 +248,7 @@ fn run(args: &Args) -> std::io::Result<()> {
                         command: order.command,
                     }),
                 ),
+                Err(e) if tui => snapshot.push_event(format!("command not sent: {e}")),
                 Err(e) => eprintln!("command not sent: {e}"),
             }
         }
@@ -220,10 +267,39 @@ fn run(args: &Args) -> std::io::Result<()> {
             last_tick = now;
         }
         for event in processor.drain_events() {
-            println!("[{:9.3}s] {event}", now.duration_since(start).as_secs_f64());
+            if let Event::CommandAcked { node, rtt_ms, .. } = &event {
+                command_rtt.insert(*node, *rtt_ms);
+            }
+            let line = format!("[{:9.3}s] {event}", now.duration_since(start).as_secs_f64());
+            if tui {
+                snapshot.push_event(line);
+            } else {
+                println!("{line}");
+            }
         }
 
-        if now.duration_since(last_report) >= report_every {
+        if tui && now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
+            snapshot.elapsed = now.duration_since(start);
+            snapshot.nodes = dashboard::rows(
+                &mut processor.fleet,
+                now.duration_since(last_snapshot),
+                &command_rtt,
+            );
+            snapshot.ring = Some(rx.stats());
+            snapshot.decode_errors = processor.fleet.decode_errors.total();
+            snapshot.commands_pending = processor.uplink.pending();
+            snapshot.recorder_dropped = rec_tx
+                .as_ref()
+                .map(|r| r.stats().evicted + r.stats().rejected)
+                .unwrap_or(0);
+            // Hold the lock only for this copy.
+            match shared.lock() {
+                Ok(mut s) => s.clone_from(&snapshot),
+                Err(poisoned) => poisoned.into_inner().clone_from(&snapshot),
+            }
+            last_snapshot = now;
+        }
+        if !tui && now.duration_since(last_report) >= report_every {
             print_status(
                 &mut processor,
                 &rx.stats(),
@@ -233,9 +309,12 @@ fn run(args: &Args) -> std::io::Result<()> {
             );
             last_report = now;
         }
-        if args
-            .duration
-            .is_some_and(|d| now.duration_since(start).as_secs_f64() >= d)
+
+        // Acquire: pairs with the dashboard's Release when the operator quits.
+        if stop.load(Ordering::Acquire)
+            || args
+                .duration
+                .is_some_and(|d| now.duration_since(start).as_secs_f64() >= d)
         {
             break;
         }
@@ -249,6 +328,15 @@ fn run(args: &Args) -> std::io::Result<()> {
     // Release: the recorder must see every record pushed above once it sees
     // the flag (see recorder::run).
     stop.store(true, Ordering::Release);
+    // The dashboard first: it gives the terminal back before we print.
+    if let Some(h) = dashboard {
+        join(h, "dashboard")?;
+    }
+    if let Some(h) = demo {
+        if h.join().is_err() {
+            eprintln!("demo thread panicked; its nodes may still be running");
+        }
+    }
     let rx_stats = join(receiver, "receiver")?;
     let rec_stats = recorder.map(|h| join(h, "recorder")).transpose()?;
 

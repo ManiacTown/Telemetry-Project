@@ -16,8 +16,8 @@ loom = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-criterion = "0.8.2"
-crossbeam-queue = "0.3.14"
+criterion = { workspace = true }
+crossbeam-queue = { workspace = true }
 
 [[bench]]
 name = "throughput"

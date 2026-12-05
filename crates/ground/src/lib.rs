@@ -1,3 +1,5 @@
+pub mod dashboard;
+pub mod demo;
 pub mod fleet;
 pub mod health;
 pub mod limits;

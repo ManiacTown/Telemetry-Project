@@ -10,6 +10,11 @@ proto = { workspace = true }
 clap = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+hdrhistogram = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ground = { path = "../ground" }
+ringbuf = { workspace = true }

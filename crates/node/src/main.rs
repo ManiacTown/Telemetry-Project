@@ -283,6 +283,28 @@ fn run(args: &Args) -> std::io::Result<()> {
         }
     }
     faults.flush(&mut |b| transmit(&socket, &mut stats, b));
+
+    // Closing heartbeat, sent around the fault injector. If the last few
+    // packets were dropped, nothing after them would ever reveal the gap, so
+    // the ground would undercount the loss. This one always goes out with
+    // the next sequence number, so the ground's lost count matches exactly
+    // what was dropped. (Killing the node skips it, which is fine: that's a
+    // crash, not a clean shutdown.)
+    let header = Header {
+        node_id: args.id,
+        session,
+        seq,
+        timestamp_ns: start.elapsed().as_nanos() as u64,
+    };
+    if let Ok(n) = encode(
+        &Packet {
+            header,
+            body: Body::Heartbeat,
+        },
+        &mut buf,
+    ) {
+        transmit(&socket, &mut stats, &buf[..n]);
+    }
     report(args.id, &vehicle, &stats, &faults.stats(), &rate, &commands);
     Ok(())
 }
@@ -304,7 +326,7 @@ fn report(
         "node {id} t={:6.1}s alt={:8.1}m vel={:7.1}m/s temp={:5.1}C | sent {} send_err {} | \
          injected: drop {} dup {} reorder {} corrupt {} delay {} | \
          commands: ran {} repeats {} rejected {} | \
-         ticks {} missed {} skipped {} late mean {:?} max {:?}",
+         ticks {} missed {} skipped {} late p50 {:?} p99 {:?} max {:?}",
         v.time_s,
         v.altitude_m,
         v.velocity_mps,
@@ -322,7 +344,8 @@ fn report(
         r.ticks,
         r.misses,
         r.skipped,
-        r.mean_late(),
+        rate.late_quantile(0.5),
+        rate.late_quantile(0.99),
         r.max_late,
     );
 }

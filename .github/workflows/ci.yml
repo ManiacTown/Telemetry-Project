@@ -38,3 +38,17 @@ jobs:
         with:
           components: miri, rust-src
       - run: cargo miri test -p ringbuf --lib
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: python3 fuzz/make_seeds.py
+      - name: fuzz the packet decoder
+        working-directory: fuzz
+        run: mkdir -p corpus/decode && cargo fuzz run decode corpus/decode seeds/decode -- -max_total_time=180
+      - name: fuzz the recording reader
+        working-directory: fuzz
+        run: mkdir -p corpus/recording && cargo fuzz run recording corpus/recording seeds/recording -- -max_total_time=120

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/proto", "crates/ringbuf", "crates/node", "crates/ground", "crates/replay"]
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"
@@ -15,6 +16,9 @@ rand_chacha = "0.3"
 crc32fast = { version = "1", default-features = false }
 proptest = "1"
 loom = "0.7"
+criterion = "0.8"
+crossbeam-queue = "0.3"
+hdrhistogram = { version = "7.6", default-features = false }
 
 [workspace.lints.rust]
 # `--cfg loom` is set by hand for the loom tests; tell rustc it is expected.

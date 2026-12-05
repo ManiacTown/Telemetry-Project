@@ -1,0 +1,32 @@
+[package]
+name = "telemetry-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+proto = { path = "../crates/proto" }
+ground = { path = "../crates/ground" }
+
+# Its own workspace: fuzzing needs nightly and libFuzzer, which the main
+# workspace's stable CI shouldn't have to build.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recording"
+path = "fuzz_targets/recording.rs"
+test = false
+doc = false
+bench = false

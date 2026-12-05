@@ -9,10 +9,12 @@ description = "Ground station: receives, validates and tracks telemetry from eve
 proto = { workspace = true }
 ringbuf = { workspace = true }
 clap = { workspace = true }
+ratatui = "0.30.2"
 
 [dev-dependencies]
 node = { path = "../node" }
 rand = { workspace = true }
+hdrhistogram = { workspace = true }
 rand_chacha = { workspace = true }
 
 [lints]
