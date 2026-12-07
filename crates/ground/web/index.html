@@ -65,7 +65,7 @@
       }
       canvas {
         width: 100%;
-        height: 520px;
+        height: 560px;
         background: var(--panel);
         border: 1px solid #30363d;
         border-radius: 6px;
@@ -75,7 +75,7 @@
         border: 1px solid #30363d;
         border-radius: 6px;
         padding: 0.5rem;
-        height: 520px;
+        height: 560px;
         overflow-y: auto;
         font-size: 0.8rem;
       }
@@ -86,7 +86,7 @@
       .legend {
         display: flex;
         gap: 1rem;
-        padding: 0 1rem;
+        padding: 0.15rem 1rem;
         color: var(--dim);
         font-size: 0.8rem;
       }
@@ -117,14 +117,28 @@
       <span><i style="background:#f85149"></i>stale</span>
       <span><i style="background:#8b0000"></i>lost</span>
     </div>
+    <div class="legend">
+      <span><i style="background:#58a6ff"></i>telemetry</span>
+      <span><i style="background:#a371f7"></i>heartbeat</span>
+      <span><i style="background:#f0883e"></i>command uplink</span>
+      <span><i style="background:#56d4dd"></i>ack</span>
+      <span><i style="background:#f85149"></i>rejected</span>
+    </div>
     <main>
       <canvas id="chart"></canvas>
       <div id="events"></div>
     </main>
     <script>
-      const COLORS = { NOMINAL: '#3fb950', DEGRADED: '#d29922', STALE: '#f85149', LOST: '#8b0000' };
-      const WINDOW_S = 60;
-      const history = new Map();
+      const HEALTH_COLORS = { NOMINAL: '#3fb950', DEGRADED: '#d29922', STALE: '#f85149', LOST: '#8b0000' };
+      const SIGNAL_COLORS = {
+        telemetry: '#58a6ff',
+        heartbeat: '#a371f7',
+        command: '#f0883e',
+        ack: '#56d4dd',
+        reject: '#f85149',
+      };
+      const SIGNAL_SIZES = { telemetry: 4, heartbeat: 6, command: 5, ack: 5, reject: 6 };
+
       const canvas = document.getElementById('chart');
       const ctx = canvas.getContext('2d');
       const statusEl = document.getElementById('status');
@@ -168,86 +182,176 @@
       }
       connect();
 
+      // Latest snapshot, plus a stream of short-lived pulses travelling
+      // along each node's signal beam. The WebSocket delivers snapshots at
+      // 10Hz; pulses animate on their own requestAnimationFrame loop so
+      // they stay smooth regardless of how often data actually arrives.
+      let latest = null;
+      let seenEvents = new Set();
+      const lastHeartbeat = new Map(); // node id -> elapsed_s of its last drawn heartbeat
+      const pulses = [];
+
       function onSnapshot(snap) {
         elapsedEl.textContent = `t=${snap.elapsed_s.toFixed(1)}s`;
-        for (const n of snap.nodes) {
-          const h = history.get(n.id) ?? [];
-          h.push({ t: snap.elapsed_s, alt: n.altitude_m, state: n.state, alarms: n.alarms });
-          while (h.length && h[0].t < snap.elapsed_s - WINDOW_S) h.shift();
-          history.set(n.id, h);
-        }
         eventsEl.innerHTML = snap.events.map(e => `<div>${escapeHtml(e)}</div>`).join('');
         eventsEl.scrollTop = eventsEl.scrollHeight;
-        draw(snap.elapsed_s);
+
+        for (const line of snap.events) {
+          if (seenEvents.has(line)) continue;
+          seenEvents.add(line);
+          handleEventLine(line);
+        }
+        if (seenEvents.size > 500) {
+          seenEvents = new Set(snap.events);
+        }
+
+        for (const n of snap.nodes) {
+          if (n.state === 'LOST') continue;
+          if ((lastHeartbeat.get(n.id) ?? -Infinity) + 1 <= snap.elapsed_s) {
+            lastHeartbeat.set(n.id, snap.elapsed_s);
+            spawnPulse(n.id, 'heartbeat', 'up', 800);
+          }
+          spawnPulse(n.id, 'telemetry', 'up', 450);
+        }
+
+        latest = snap;
+      }
+
+      // Every event line is timestamped, so exact string equality is a
+      // reliable "have I already turned this into a pulse?" check across
+      // the trailing-20-line window the server resends each tick.
+      function handleEventLine(line) {
+        const m = line.match(/node (\d+): (.*)$/);
+        if (!m) return;
+        const nodeId = parseInt(m[1], 10);
+        const text = m[2];
+        if (/^command #\d+ .*\bsent$/.test(text)) spawnPulse(nodeId, 'command', 'down', 700);
+        else if (/ACCEPTED/.test(text)) spawnPulse(nodeId, 'ack', 'up', 700);
+        else if (/REJECTED|NO ACK/.test(text)) spawnPulse(nodeId, 'reject', 'up', 700);
+      }
+
+      function spawnPulse(nodeId, kind, dir, duration) {
+        pulses.push({ nodeId, kind, dir, start: performance.now(), duration });
       }
 
       function escapeHtml(s) {
         return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
       }
 
-      function draw(now) {
+      // Altitude climbs without bound in the demo scenario, so map it onto
+      // screen space asymptotically: it keeps climbing but never reaches
+      // the top of the canvas.
+      function altitudeY(stationY, maxRise, altitude) {
+        if (!Number.isFinite(altitude) || altitude <= 0) return stationY;
+        const REF = 3000;
+        return stationY - maxRise * (altitude / (altitude + REF));
+      }
+
+      function draw() {
+        requestAnimationFrame(draw);
         const w = canvas.width, h = canvas.height;
-        ctx.clearRect(0, 0, w, h);
-        if (history.size === 0) return;
 
-        let maxAlt = 100;
-        for (const points of history.values()) {
-          for (const p of points) if (Number.isFinite(p.alt)) maxAlt = Math.max(maxAlt, p.alt);
-        }
-        maxAlt *= 1.1;
-        const t0 = now - WINDOW_S;
-        const x = (t) => ((t - t0) / WINDOW_S) * w;
-        const y = (alt) => h - (alt / maxAlt) * (h - 40) - 20;
+        const sky = ctx.createLinearGradient(0, 0, 0, h);
+        sky.addColorStop(0, '#0d1117');
+        sky.addColorStop(1, '#010409');
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, w, h);
 
-        // Gridlines.
-        ctx.strokeStyle = '#21262d';
-        ctx.lineWidth = 1;
-        for (let i = 0; i <= 4; i++) {
-          const gy = 20 + (i * (h - 40)) / 4;
-          ctx.beginPath();
-          ctx.moveTo(0, gy);
-          ctx.lineTo(w, gy);
-          ctx.stroke();
-        }
+        if (!latest || latest.nodes.length === 0) return;
 
-        for (const [id, points] of history) {
-          if (points.length === 0) continue;
-          const last = points[points.length - 1];
-          const color = COLORS[last.state] ?? '#888';
+        const stationX = w / 2;
+        const stationY = h - 60 * devicePixelRatio;
+        const maxRise = h - 120 * devicePixelRatio;
 
-          // Trail.
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 2 * devicePixelRatio;
-          ctx.beginPath();
-          points.forEach((p, i) => {
-            const px = x(p.t), py = Number.isFinite(p.alt) ? y(p.alt) : y(0);
-            i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+        const nodes = [...latest.nodes].sort((a, b) => a.id - b.id);
+        const slotW = w / (nodes.length + 1);
+        const positions = new Map();
+        nodes.forEach((n, i) => {
+          positions.set(n.id, {
+            x: slotW * (i + 1),
+            y: altitudeY(stationY, maxRise, n.altitude_m),
+            node: n,
           });
-          ctx.stroke();
+        });
 
-          // Marker: a little rocket (triangle).
-          const px = x(last.t), py = Number.isFinite(last.alt) ? y(last.alt) : y(0);
-          if (last.alarms.length > 0) {
-            const pulse = 8 + 4 * Math.sin(Date.now() / 150);
-            ctx.strokeStyle = '#f85149';
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.arc(px, py, pulse + 8, 0, Math.PI * 2);
-            ctx.stroke();
+        // Signal beams, under everything else.
+        ctx.lineWidth = 1.5 * devicePixelRatio;
+        ctx.strokeStyle = '#30363d';
+        for (const { x, y, node } of positions.values()) {
+          ctx.setLineDash(node.state === 'STALE' || node.state === 'LOST' ? [6, 6] : []);
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(stationX, stationY);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+
+        // Pulses travelling along those beams.
+        const now = performance.now();
+        for (let i = pulses.length - 1; i >= 0; i--) {
+          const p = pulses[i];
+          const progress = (now - p.start) / p.duration;
+          const pos = positions.get(p.nodeId);
+          if (progress >= 1 || !pos) {
+            pulses.splice(i, 1);
+            continue;
           }
+          const t = p.dir === 'up' ? progress : 1 - progress; // 'up': node -> station
+          const px = pos.x + (stationX - pos.x) * t;
+          const py = pos.y + (stationY - pos.y) * t;
+          const r = (SIGNAL_SIZES[p.kind] ?? 4) * devicePixelRatio;
+          const color = SIGNAL_COLORS[p.kind] ?? '#fff';
+          ctx.save();
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 8 * devicePixelRatio;
           ctx.fillStyle = color;
           ctx.beginPath();
-          ctx.moveTo(px, py - 10 * devicePixelRatio);
-          ctx.lineTo(px - 6 * devicePixelRatio, py + 8 * devicePixelRatio);
-          ctx.lineTo(px + 6 * devicePixelRatio, py + 8 * devicePixelRatio);
-          ctx.closePath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
           ctx.fill();
-
-          ctx.fillStyle = '#c9d1d9';
-          ctx.font = `${11 * devicePixelRatio}px monospace`;
-          ctx.fillText(`#${id}`, px + 10 * devicePixelRatio, py);
+          ctx.restore();
         }
+
+        // Ground station.
+        ctx.textAlign = 'center';
+        ctx.font = `${28 * devicePixelRatio}px sans-serif`;
+        ctx.fillText('\u{1F4E1}', stationX, stationY + 10 * devicePixelRatio);
+        ctx.fillStyle = '#6e7681';
+        ctx.font = `${10 * devicePixelRatio}px monospace`;
+        ctx.fillText('GROUND STATION', stationX, stationY + 32 * devicePixelRatio);
+
+        // Rockets.
+        for (const { x, y, node } of positions.values()) {
+          const color = HEALTH_COLORS[node.state] ?? '#888';
+
+          if (node.alarms.length > 0) {
+            const pulse = (10 + 5 * Math.sin(now / 150)) * devicePixelRatio;
+            ctx.strokeStyle = '#f85149';
+            ctx.lineWidth = 2 * devicePixelRatio;
+            ctx.beginPath();
+            ctx.arc(x, y, pulse + 14 * devicePixelRatio, 0, Math.PI * 2);
+            ctx.stroke();
+          } else {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2 * devicePixelRatio;
+            ctx.beginPath();
+            ctx.arc(x, y, 16 * devicePixelRatio, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          ctx.font = `${22 * devicePixelRatio}px sans-serif`;
+          ctx.fillText('\u{1F680}', x, y + 8 * devicePixelRatio);
+
+          ctx.fillStyle = color;
+          ctx.font = `${11 * devicePixelRatio}px monospace`;
+          ctx.fillText(`#${node.id}`, x, y + 28 * devicePixelRatio);
+
+          ctx.fillStyle = '#6e7681';
+          const altText = Number.isFinite(node.altitude_m) ? `${Math.round(node.altitude_m)}m` : '--';
+          ctx.fillText(altText, x, y + 42 * devicePixelRatio);
+        }
+        ctx.textAlign = 'left';
       }
+      requestAnimationFrame(draw);
     </script>
   </body>
 </html>

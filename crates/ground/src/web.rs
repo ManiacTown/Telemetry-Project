@@ -14,7 +14,7 @@
 //! keeping with the rest of this project's hand-written wire formats.
 
 use std::io::{ErrorKind, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -141,11 +141,19 @@ fn respond(
     content_type: &str,
     body: &str,
 ) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    // One buffer, one write: `write!` would otherwise split the response
+    // into several small writes, and closing the socket right after the
+    // last one can race a graceful close on Windows, sending a reset that
+    // truncates the response for some clients instead of a clean FIN.
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len(),
-    )
+    );
+    response.push_str(body);
+    stream.write_all(response.as_bytes())?;
+    stream.flush()?;
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
 }
 
 fn serve_index(mut stream: TcpStream) -> std::io::Result<()> {
