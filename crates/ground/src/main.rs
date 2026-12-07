@@ -216,8 +216,12 @@ fn run(args: &Args) -> std::io::Result<()> {
     }
     let web_server = match &args.web {
         Some(addr) => {
-            let (addr, shared, demo_ctl, stop) =
-                (addr.clone(), Arc::clone(&shared), demo_ctl.clone(), Arc::clone(&stop));
+            let (addr, shared, demo_ctl, stop) = (
+                addr.clone(),
+                Arc::clone(&shared),
+                demo_ctl.clone(),
+                Arc::clone(&stop),
+            );
             Some(
                 thread::Builder::new()
                     .name("web".into())

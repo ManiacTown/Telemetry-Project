@@ -42,7 +42,12 @@ pub struct DemoControl {
 }
 
 impl DemoControl {
-    pub fn new(ground: String, start: Instant, orders: Sender<Order>, stop: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        ground: String,
+        start: Instant,
+        orders: Sender<Order>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             ground,
             start,
@@ -144,7 +149,12 @@ fn respond(
 }
 
 fn serve_index(mut stream: TcpStream) -> std::io::Result<()> {
-    respond(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML)
+    respond(
+        &mut stream,
+        "200 OK",
+        "text/html; charset=utf-8",
+        INDEX_HTML,
+    )
 }
 
 fn serve_demo_start(mut stream: TcpStream, demo: &DemoControl) -> std::io::Result<()> {
