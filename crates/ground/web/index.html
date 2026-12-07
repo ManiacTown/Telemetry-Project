@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>telemetry-rs</title>
+    <style>
+      :root {
+        --bg: #0d1117;
+        --panel: #161b22;
+        --text: #c9d1d9;
+        --dim: #6e7681;
+        --green: #3fb950;
+        --yellow: #d29922;
+        --red: #f85149;
+        --darkred: #8b0000;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-monospace, Consolas, monospace;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        padding: 0.75rem 1rem;
+        border-bottom: 1px solid #30363d;
+      }
+      header h1 {
+        font-size: 1rem;
+        margin: 0;
+        font-weight: 600;
+      }
+      #status {
+        color: var(--dim);
+      }
+      #status.connected {
+        color: var(--green);
+      }
+      button {
+        background: var(--panel);
+        color: var(--text);
+        border: 1px solid #30363d;
+        border-radius: 4px;
+        padding: 0.4rem 0.8rem;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--green);
+      }
+      button:disabled {
+        color: var(--dim);
+        cursor: default;
+      }
+      main {
+        display: grid;
+        grid-template-columns: 1fr 320px;
+        gap: 1rem;
+        padding: 1rem;
+      }
+      canvas {
+        width: 100%;
+        height: 520px;
+        background: var(--panel);
+        border: 1px solid #30363d;
+        border-radius: 6px;
+      }
+      #events {
+        background: var(--panel);
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 0.5rem;
+        height: 520px;
+        overflow-y: auto;
+        font-size: 0.8rem;
+      }
+      #events div {
+        padding: 2px 0;
+        border-bottom: 1px solid #21262d;
+      }
+      .legend {
+        display: flex;
+        gap: 1rem;
+        padding: 0 1rem;
+        color: var(--dim);
+        font-size: 0.8rem;
+      }
+      .legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+      }
+      .legend i {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        display: inline-block;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>telemetry-rs</h1>
+      <span id="status">connecting...</span>
+      <button id="demo-btn">start demo</button>
+      <span style="flex:1"></span>
+      <span id="elapsed">t=0.0s</span>
+    </header>
+    <div class="legend">
+      <span><i style="background:#3fb950"></i>nominal</span>
+      <span><i style="background:#d29922"></i>degraded</span>
+      <span><i style="background:#f85149"></i>stale</span>
+      <span><i style="background:#8b0000"></i>lost</span>
+    </div>
+    <main>
+      <canvas id="chart"></canvas>
+      <div id="events"></div>
+    </main>
+    <script>
+      const COLORS = { NOMINAL: '#3fb950', DEGRADED: '#d29922', STALE: '#f85149', LOST: '#8b0000' };
+      const WINDOW_S = 60;
+      const history = new Map();
+      const canvas = document.getElementById('chart');
+      const ctx = canvas.getContext('2d');
+      const statusEl = document.getElementById('status');
+      const elapsedEl = document.getElementById('elapsed');
+      const eventsEl = document.getElementById('events');
+      const demoBtn = document.getElementById('demo-btn');
+
+      function resize() {
+        canvas.width = canvas.clientWidth * devicePixelRatio;
+        canvas.height = canvas.clientHeight * devicePixelRatio;
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      demoBtn.addEventListener('click', () => {
+        demoBtn.disabled = true;
+        demoBtn.textContent = 'starting...';
+        fetch('/demo/start')
+          .then(r => r.text())
+          .then(t => {
+            demoBtn.textContent = t;
+          })
+          .catch(() => {
+            demoBtn.disabled = false;
+            demoBtn.textContent = 'start demo';
+          });
+      });
+
+      function connect() {
+        const ws = new WebSocket(`ws://${location.host}/ws`);
+        ws.onopen = () => {
+          statusEl.textContent = 'connected';
+          statusEl.className = 'connected';
+        };
+        ws.onclose = () => {
+          statusEl.textContent = 'disconnected, retrying...';
+          statusEl.className = '';
+          setTimeout(connect, 1000);
+        };
+        ws.onmessage = (ev) => onSnapshot(JSON.parse(ev.data));
+      }
+      connect();
+
+      function onSnapshot(snap) {
+        elapsedEl.textContent = `t=${snap.elapsed_s.toFixed(1)}s`;
+        for (const n of snap.nodes) {
+          const h = history.get(n.id) ?? [];
+          h.push({ t: snap.elapsed_s, alt: n.altitude_m, state: n.state, alarms: n.alarms });
+          while (h.length && h[0].t < snap.elapsed_s - WINDOW_S) h.shift();
+          history.set(n.id, h);
+        }
+        eventsEl.innerHTML = snap.events.map(e => `<div>${escapeHtml(e)}</div>`).join('');
+        eventsEl.scrollTop = eventsEl.scrollHeight;
+        draw(snap.elapsed_s);
+      }
+
+      function escapeHtml(s) {
+        return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+      }
+
+      function draw(now) {
+        const w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        if (history.size === 0) return;
+
+        let maxAlt = 100;
+        for (const points of history.values()) {
+          for (const p of points) if (Number.isFinite(p.alt)) maxAlt = Math.max(maxAlt, p.alt);
+        }
+        maxAlt *= 1.1;
+        const t0 = now - WINDOW_S;
+        const x = (t) => ((t - t0) / WINDOW_S) * w;
+        const y = (alt) => h - (alt / maxAlt) * (h - 40) - 20;
+
+        // Gridlines.
+        ctx.strokeStyle = '#21262d';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 4; i++) {
+          const gy = 20 + (i * (h - 40)) / 4;
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(w, gy);
+          ctx.stroke();
+        }
+
+        for (const [id, points] of history) {
+          if (points.length === 0) continue;
+          const last = points[points.length - 1];
+          const color = COLORS[last.state] ?? '#888';
+
+          // Trail.
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2 * devicePixelRatio;
+          ctx.beginPath();
+          points.forEach((p, i) => {
+            const px = x(p.t), py = Number.isFinite(p.alt) ? y(p.alt) : y(0);
+            i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+          });
+          ctx.stroke();
+
+          // Marker: a little rocket (triangle).
+          const px = x(last.t), py = Number.isFinite(last.alt) ? y(last.alt) : y(0);
+          if (last.alarms.length > 0) {
+            const pulse = 8 + 4 * Math.sin(Date.now() / 150);
+            ctx.strokeStyle = '#f85149';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(px, py, pulse + 8, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.moveTo(px, py - 10 * devicePixelRatio);
+          ctx.lineTo(px - 6 * devicePixelRatio, py + 8 * devicePixelRatio);
+          ctx.lineTo(px + 6 * devicePixelRatio, py + 8 * devicePixelRatio);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = '#c9d1d9';
+          ctx.font = `${11 * devicePixelRatio}px monospace`;
+          ctx.fillText(`#${id}`, px + 10 * devicePixelRatio, py);
+        }
+      }
+    </script>
+  </body>
+</html>

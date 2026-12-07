@@ -16,7 +16,7 @@ use ground::processor::Processor;
 use ground::receiver::{self, Datagram};
 use ground::record::{self, Record, Settings};
 use ground::uplink::UplinkConfig;
-use ground::{demo, operator, recorder, report};
+use ground::{operator, recorder, report, web};
 use ringbuf::Producer;
 
 #[derive(Parser, Debug)]
@@ -40,6 +40,10 @@ struct Args {
     /// Print the event log and a status table instead of the dashboard.
     #[arg(long)]
     plain: bool,
+    /// Serves a live browser dashboard (and lets the demo be started from
+    /// it) at this address, e.g. 127.0.0.1:8090. Off by default.
+    #[arg(long)]
+    web: Option<String>,
     /// A node with no fresh telemetry for this many ms is STALE.
     #[arg(long, default_value_t = 500)]
     stale_ms: u64,
@@ -200,12 +204,27 @@ fn run(args: &Args) -> std::io::Result<()> {
         operator::spawn_stdin(start, order_tx.clone())?;
         None
     };
-    let demo = if args.demo {
-        let ground = format!("127.0.0.1:{port}");
-        Some(demo::start(ground, start, order_tx, Arc::clone(&stop))?)
-    } else {
-        drop(order_tx);
-        None
+    let demo_ctl = web::DemoControl::new(
+        format!("127.0.0.1:{port}"),
+        start,
+        order_tx.clone(),
+        Arc::clone(&stop),
+    );
+    drop(order_tx);
+    if args.demo {
+        demo_ctl.try_start()?;
+    }
+    let web_server = match &args.web {
+        Some(addr) => {
+            let (addr, shared, demo_ctl, stop) =
+                (addr.clone(), Arc::clone(&shared), demo_ctl.clone(), Arc::clone(&stop));
+            Some(
+                thread::Builder::new()
+                    .name("web".into())
+                    .spawn(move || web::run(&addr, shared, demo_ctl, stop))?,
+            )
+        }
+        None => None,
     };
 
     let mut send = |addr: SocketAddr, bytes: &[u8]| {
@@ -223,6 +242,7 @@ fn run(args: &Args) -> std::io::Result<()> {
         ..Snapshot::default()
     };
     let mut command_rtt: BTreeMap<u16, f64> = BTreeMap::new();
+    let publish = tui || args.web.is_some();
 
     // The order of calls below is the order they are recorded in, and so the
     // order replay repeats them in.
@@ -248,8 +268,14 @@ fn run(args: &Args) -> std::io::Result<()> {
                         command: order.command,
                     }),
                 ),
-                Err(e) if tui => snapshot.push_event(format!("command not sent: {e}")),
-                Err(e) => eprintln!("command not sent: {e}"),
+                Err(e) => {
+                    if !tui {
+                        eprintln!("command not sent: {e}");
+                    }
+                    if publish {
+                        snapshot.push_event(format!("command not sent: {e}"));
+                    }
+                }
             }
         }
 
@@ -271,14 +297,15 @@ fn run(args: &Args) -> std::io::Result<()> {
                 command_rtt.insert(*node, *rtt_ms);
             }
             let line = format!("[{:9.3}s] {event}", now.duration_since(start).as_secs_f64());
-            if tui {
-                snapshot.push_event(line);
-            } else {
+            if !tui {
                 println!("{line}");
+            }
+            if publish {
+                snapshot.push_event(line);
             }
         }
 
-        if tui && now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
+        if publish && now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
             snapshot.elapsed = now.duration_since(start);
             snapshot.nodes = dashboard::rows(
                 &mut processor.fleet,
@@ -332,9 +359,10 @@ fn run(args: &Args) -> std::io::Result<()> {
     if let Some(h) = dashboard {
         join(h, "dashboard")?;
     }
-    if let Some(h) = demo {
+    demo_ctl.join_if_started();
+    if let Some(h) = web_server {
         if h.join().is_err() {
-            eprintln!("demo thread panicked; its nodes may still be running");
+            eprintln!("web thread panicked");
         }
     }
     let rx_stats = join(receiver, "receiver")?;

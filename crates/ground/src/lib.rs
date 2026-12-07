@@ -11,3 +11,4 @@ pub mod recorder;
 pub mod replay;
 pub mod report;
 pub mod uplink;
+pub mod web;
